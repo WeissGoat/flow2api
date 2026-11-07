@@ -100,59 +100,71 @@ RECAPTCHA_EXECUTE_SOURCE = r"""(async (siteKey, requestedAction, timeoutMs) => {
                 return { ok: false, error: 'reCAPTCHA execute is unavailable' };
             }
 
+            // 本地补丁：新版 Flow 的 enterprise.execute 已是原生 bound 函数，bind 钩子
+            // 捕获不到；旧逻辑会 render 到 document.documentElement（非空）而抛出
+            // "placeholder element must be empty"。未捕获时优先直接用 siteKey 调用
+            // （复用页面自带的 auto-render client），失败再渲染到一个全新的空容器。
+            const renderFreshClient = () => {
+                const enterprise = window.grecaptcha && window.grecaptcha.enterprise;
+                if (!enterprise || typeof enterprise.render !== 'function') return undefined;
+                if (window.__flow2apiRecaptchaClientId === undefined) {
+                    const holder = document.createElement('div');
+                    holder.style.display = 'none';
+                    (document.body || document.documentElement).appendChild(holder);
+                    window.__flow2apiRecaptchaClientId = enterprise.render(
+                        holder,
+                        { sitekey: siteKey, size: 'invisible', action: requestedAction }
+                    );
+                }
+                return window.__flow2apiRecaptchaClientId;
+            };
             let executeTarget = siteKey;
-            try {
-                if (
-                    !capturedExecute &&
-                    window.grecaptcha &&
-                    window.grecaptcha.enterprise &&
-                    typeof window.grecaptcha.enterprise.render === 'function' &&
-                    window.__flow2apiRecaptchaClientId === undefined
-                ) {
-                    window.__flow2apiRecaptchaClientId =
-                        window.grecaptcha.enterprise.render(
-                            document.documentElement,
-                            { sitekey: siteKey, action: requestedAction }
-                        );
-                }
-                if (window.__flow2apiRecaptchaClientId !== undefined) {
-                    executeTarget = window.__flow2apiRecaptchaClientId;
-                }
-            } catch (renderError) {
-                return {
-                    ok: false,
-                    error: renderError && renderError.message
-                        ? renderError.message
-                        : String(renderError)
-                };
+            if (!capturedExecute && window.__flow2apiRecaptchaClientId !== undefined) {
+                executeTarget = window.__flow2apiRecaptchaClientId;
             }
 
+            const runExecute = (target) => new Promise((resolve, reject) => {
+                let settled = false;
+                const finish = (handler, value) => {
+                    if (settled) return;
+                    settled = true;
+                    handler(value);
+                };
+                const timer = setTimeout(() => {
+                    finish(reject, new Error('execute timeout'));
+                }, timeoutMs);
+                try {
+                    Promise.resolve(execute(target, { action: requestedAction }))
+                        .then(value => {
+                            clearTimeout(timer);
+                            finish(resolve, value);
+                        })
+                        .catch(error => {
+                            clearTimeout(timer);
+                            finish(reject, error);
+                        });
+                } catch (error) {
+                    clearTimeout(timer);
+                    finish(reject, error);
+                }
+            });
+
             try {
-                const token = await new Promise((resolve, reject) => {
-                    let settled = false;
-                    const finish = (handler, value) => {
-                        if (settled) return;
-                        settled = true;
-                        handler(value);
-                    };
-                    const timer = setTimeout(() => {
-                        finish(reject, new Error('execute timeout'));
-                    }, timeoutMs);
+                let token;
+                try {
+                    token = await runExecute(executeTarget);
+                } catch (firstError) {
+                    if (capturedExecute || executeTarget !== siteKey) throw firstError;
+                    let freshTarget;
                     try {
-                        Promise.resolve(execute(executeTarget, { action: requestedAction }))
-                            .then(value => {
-                                clearTimeout(timer);
-                                finish(resolve, value);
-                            })
-                            .catch(error => {
-                                clearTimeout(timer);
-                                finish(reject, error);
-                            });
-                    } catch (error) {
-                        clearTimeout(timer);
-                        finish(reject, error);
+                        freshTarget = renderFreshClient();
+                    } catch (renderError) {
+                        throw firstError;
                     }
-                });
+                    if (freshTarget === undefined) throw firstError;
+                    executeTarget = freshTarget;
+                    token = await runExecute(executeTarget);
+                }
                 return { ok: true, token };
             } catch (error) {
                 const debug = {
