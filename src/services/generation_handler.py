@@ -2045,6 +2045,7 @@ class GenerationHandler:
             "public_error_unusual_activity",
             "too much traffic",
             "error_no_slot_available",
+            "browser captcha queue wait timeout",
             "打码服务资源不足",
             "打码服务资源阻塞",
             "yescaptcha",
@@ -2119,7 +2120,7 @@ class GenerationHandler:
                         f"上传 {len(images)} 张参考图片...\n"
                     )
 
-                # 本地补丁：同一 token 下相同参考图复用已上传的 mediaId，其余并行上传
+                # 本地补丁：同一 token 下相同参考图复用已上传的 mediaId，未命中的按服务容量上传
                 upload_keys = [
                     self._upload_cache_key(token.id, image_bytes)
                     for image_bytes in images
@@ -2133,23 +2134,28 @@ class GenerationHandler:
                     elif key not in pending_uploads:
                         pending_uploads[key] = image_bytes
                 cache_hits = sum(1 for key in upload_keys if key in media_ids)
-                if pending_uploads:
-                    uploaded_ids = await asyncio.gather(
-                        *[
-                            self.flow_client.upload_image(
-                                token.at,
-                                image_bytes,
-                                model_config["aspect_ratio"],
-                                project_id=project_id,
-                                token_id=token.id,
-                                google_cookies=getattr(token, "google_cookies", None),
-                            )
-                            for image_bytes in pending_uploads.values()
-                        ]
+
+                async def upload_reference(key: tuple, image_bytes: bytes) -> None:
+                    media_id = await self.flow_client.upload_image(
+                        token.at,
+                        image_bytes,
+                        model_config["aspect_ratio"],
+                        project_id=project_id,
+                        token_id=token.id,
+                        google_cookies=getattr(token, "google_cookies", None),
                     )
-                    for key, media_id in zip(pending_uploads, uploaded_ids):
-                        media_ids[key] = media_id
-                        self._store_cached_upload(key, media_id)
+                    media_ids[key] = media_id
+                    self._store_cached_upload(key, media_id)
+
+                if config.captcha_method == "browser":
+                    # The shared browser slot is held until the upload completes.
+                    # Do not start queue timers for sibling images in the same request.
+                    for key, image_bytes in pending_uploads.items():
+                        await upload_reference(key, image_bytes)
+                elif pending_uploads:
+                    await asyncio.gather(
+                        *(upload_reference(key, data) for key, data in pending_uploads.items())
+                    )
                 image_inputs = [
                     {
                         "name": media_ids[key],
