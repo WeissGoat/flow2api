@@ -362,6 +362,34 @@ class CurrentFlowClientMixin:
         finally:
             await self._notify_browser_captcha_request_finished(browser_id)
 
+    async def _resolve_generated_images(
+        self, payload: Any, *, at: str, project_id: str,
+        google_cookies: Optional[str], token_id: Optional[int],
+    ) -> dict:
+        # ogiZ0b can return private ASB previews instead of downloadable images.
+        # Resolve the generated media ID once using the same account and project.
+        items = payload[0] if isinstance(payload, list) and payload else None
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, list) or len(item) < 6 or not self._is_uuid(item[0]):
+                    continue
+                previews = item[5]
+                if not isinstance(previews, list) or self._find_flow_content_url(item, "image"):
+                    continue
+                if not any(
+                    isinstance(url, str) and url.startswith("https://lh3.googleusercontent.com/asb/")
+                    for url in previews
+                ):
+                    continue
+                detail = await self.get_media(
+                    at, item[0], project_id=project_id,
+                    google_cookies=google_cookies, token_id=token_id,
+                )
+                url = self._find_flow_content_url(detail, "image")
+                if url:
+                    item.append(url)
+        return self._normalize_frontend_image_generation_response(payload)
+
     async def generate_image(
         self,
         at: str,
@@ -436,7 +464,10 @@ class CurrentFlowClientMixin:
                     ),
                 )
                 submission_accepted = True
-                result = self._normalize_frontend_image_generation_response(payload)
+                result = await self._resolve_generated_images(
+                    payload, at=at, project_id=project_id,
+                    google_cookies=google_cookies, token_id=token_id,
+                )
                 attempt["success"] = True
                 attempt["duration_ms"] = int((time.time() - started_at) * 1000)
                 trace["generation_attempts"].append(attempt)

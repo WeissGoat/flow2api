@@ -197,6 +197,31 @@ class ImageModelRolloutTests(unittest.IsolatedAsyncioTestCase):
                 token_id=7,
             )
 
+    async def test_asb_preview_resolves_original_without_resubmitting(self):
+        del self.client._normalize_frontend_image_generation_response
+        media_id = "10000000-0000-4000-8000-000000000001"
+        preview = "https://lh3.googleusercontent.com/asb/preview"
+        original = f"https://flow-content.google/image/{media_id}"
+        self.client._current_rpc.side_effect = [
+            [[[media_id, None, PROJECT_ID, None, None, [None, preview]]]],
+            [media_id, PROJECT_ID, [original]],
+        ]
+        result, _, _ = await self.generate()
+        self.assertEqual(result["media"][0]["image"]["generatedImage"]["fifeUrl"], original)
+        calls = self.client._current_rpc.await_args_list
+        self.assertEqual([c.kwargs["rpc_id"] for c in calls], ["ogiZ0b", "as29s"])
+        self.assertEqual(calls[1].kwargs["argument"], [media_id])
+        self.assertEqual(calls[1].kwargs["token_id"], 7)
+        self.assertEqual(calls[1].kwargs["project_id"], PROJECT_ID)
+
+    async def test_direct_image_skips_media_lookup(self):
+        del self.client._normalize_frontend_image_generation_response
+        original = "https://flow-content.google/image/original"
+        self.client._current_rpc.return_value = [[[PROJECT_ID, original]]]
+        result, _, _ = await self.generate()
+        self.assertEqual(result["media"][0]["image"]["generatedImage"]["fifeUrl"], original)
+        self.client._current_rpc.assert_awaited_once()
+
     async def test_not_found_does_not_submit_a_retired_model(self):
         for code in ("5", "[5]"):
             with self.subTest(code=code):
